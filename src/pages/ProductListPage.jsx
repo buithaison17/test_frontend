@@ -1,22 +1,54 @@
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import api from '../api/axiosClient.js';
 import ProductTable from '../components/ProductTable.jsx';
 import ConfirmDialog from '../components/ConfirmDialog.jsx';
 import { useToast } from '../context/ToastContext.jsx';
+import useProductSearch from '../hooks/useProductSearch.js';
+
+const PAGE_LIMIT = 10;
+
+function parsePage(raw) {
+  const num = Number(raw);
+  return Number.isInteger(num) && num >= 1 ? num : 1;
+}
 
 export default function ProductListPage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { showToast } = useToast();
 
-  const [products, setProducts] = useState([]);
+  const qFromUrl = searchParams.get('q') ?? '';
+  const categoryFromUrl = searchParams.get('category') ?? '';
+  const statusFromUrl = searchParams.get('status') ?? '';
+  const pageFromUrl = parsePage(searchParams.get('page'));
+
+  const [searchInput, setSearchInput] = useState(qFromUrl);
+  const [categories, setCategories] = useState([]);
   const [categoryMap, setCategoryMap] = useState({});
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
   const [reloadTick, setReloadTick] = useState(0);
 
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleting, setDeleting] = useState(false);
+
+  const {
+    data: products,
+    total,
+    loading,
+    error,
+    setData: setProducts,
+  } = useProductSearch(
+    {
+      q: qFromUrl,
+      category: categoryFromUrl,
+      status: statusFromUrl,
+      page: pageFromUrl,
+      limit: PAGE_LIMIT,
+    },
+    reloadTick,
+  );
+
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_LIMIT));
 
   useEffect(() => {
     let cancelled = false;
@@ -25,8 +57,10 @@ export default function ProductListPage() {
       try {
         const res = await api.get('/categories');
         if (cancelled) return;
+        const list = res.data || [];
+        setCategories(list);
         const map = {};
-        for (const cat of res.data || []) {
+        for (const cat of list) {
           map[cat.id] = cat.name;
         }
         setCategoryMap(map);
@@ -41,31 +75,55 @@ export default function ProductListPage() {
     };
   }, []);
 
+  // Sync searchInput when URL changes (e.g. browser Back/Forward)
   useEffect(() => {
-    let cancelled = false;
+    setSearchInput(qFromUrl);
+  }, [qFromUrl]);
 
-    async function loadProducts() {
-      setLoading(true);
-      setError('');
-      try {
-        const res = await api.get('/products', { params: { page: 1, limit: 10 } });
-        if (cancelled) return;
-        setProducts(res.data?.data || []);
-      } catch (err) {
-        if (cancelled) return;
-        setError(err.response?.data?.message || err.message || 'Không thể tải danh sách sản phẩm');
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
+  function updateQueryParams(updates, options = {}) {
+    const next = new URLSearchParams(searchParams);
+    for (const [key, value] of Object.entries(updates)) {
+      if (value === undefined || value === null || value === '') {
+        next.delete(key);
+      } else {
+        next.set(key, String(value));
       }
     }
+    setSearchParams(next, options);
+  }
 
-    loadProducts();
-    return () => {
-      cancelled = true;
-    };
-  }, [reloadTick]);
+  // Debounce search input 400ms before updating URL
+  useEffect(() => {
+    const trimmedInput = searchInput.trim();
+    const trimmedUrl = qFromUrl.trim();
+    if (trimmedInput === trimmedUrl) return;
+
+    const timer = setTimeout(() => {
+      updateQueryParams({ q: trimmedInput, page: 1 });
+    }, 400);
+
+    return () => clearTimeout(timer);
+  }, [searchInput, qFromUrl]);
+
+  // Clamp out-of-range page (e.g. page=999) when total is known
+  useEffect(() => {
+    if (!loading && !error && total > 0 && pageFromUrl > totalPages) {
+      updateQueryParams({ page: totalPages }, { replace: true });
+    }
+  }, [loading, error, total, pageFromUrl, totalPages]);
+
+  function handleCategoryChange(e) {
+    updateQueryParams({ category: e.target.value, page: 1 });
+  }
+
+  function handleStatusChange(e) {
+    updateQueryParams({ status: e.target.value, page: 1 });
+  }
+
+  function handlePageChange(nextPage) {
+    if (nextPage < 1 || nextPage > totalPages) return;
+    updateQueryParams({ page: nextPage });
+  }
 
   function handleRetry() {
     setReloadTick((t) => t + 1);
@@ -83,9 +141,10 @@ export default function ProductListPage() {
       setProducts((prev) => prev.filter((p) => p.id !== deleteTarget.id));
       setDeleteTarget(null);
       showToast('Đã xoá sản phẩm');
+      setReloadTick((t) => t + 1);
     } catch (err) {
       setDeleteTarget(null);
-      setError(err.response?.data?.message || err.message || 'Xoá sản phẩm thất bại');
+      showToast(err.response?.data?.message || err.message || 'Xoá sản phẩm thất bại');
     } finally {
       setDeleting(false);
     }
@@ -103,6 +162,47 @@ export default function ProductListPage() {
         >
           Thêm sản phẩm
         </button>
+      </div>
+
+      <div className="toolbar">
+        <input
+          type="search"
+          data-testid="search-input"
+          className="search-input"
+          value={searchInput}
+          onChange={(e) => setSearchInput(e.target.value)}
+          placeholder="Tìm theo tên hoặc SKU..."
+          aria-label="Tìm kiếm sản phẩm"
+        />
+
+        <div className="filter-group">
+          <select
+            data-testid="category-filter"
+            className="filter-select"
+            value={categoryFromUrl}
+            onChange={handleCategoryChange}
+            aria-label="Lọc theo danh mục"
+          >
+            <option value="">Tất cả</option>
+            {categories.map((cat) => (
+              <option key={cat.id} value={cat.id}>
+                {cat.name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            data-testid="status-filter"
+            className="filter-select"
+            value={statusFromUrl}
+            onChange={handleStatusChange}
+            aria-label="Lọc theo trạng thái"
+          >
+            <option value="">Tất cả</option>
+            <option value="active">Đang bán</option>
+            <option value="inactive">Ngừng bán</option>
+          </select>
+        </div>
       </div>
 
       {loading ? (
@@ -126,12 +226,38 @@ export default function ProductListPage() {
           Không có sản phẩm nào.
         </div>
       ) : (
-        <ProductTable
-          products={products}
-          categoryMap={categoryMap}
-          onEdit={handleEdit}
-          onDelete={(product) => setDeleteTarget(product)}
-        />
+        <>
+          <ProductTable
+            products={products}
+            categoryMap={categoryMap}
+            onEdit={handleEdit}
+            onDelete={(product) => setDeleteTarget(product)}
+          />
+
+          <div data-testid="pagination" className="pagination">
+            <button
+              type="button"
+              data-testid="page-prev"
+              className="btn-secondary"
+              disabled={pageFromUrl <= 1}
+              onClick={() => handlePageChange(pageFromUrl - 1)}
+            >
+              Trước
+            </button>
+            <span data-testid="page-current" className="page-current">
+              {pageFromUrl} / {totalPages}
+            </span>
+            <button
+              type="button"
+              data-testid="page-next"
+              className="btn-secondary"
+              disabled={pageFromUrl >= totalPages}
+              onClick={() => handlePageChange(pageFromUrl + 1)}
+            >
+              Sau
+            </button>
+          </div>
+        </>
       )}
 
       <ConfirmDialog
